@@ -3,9 +3,11 @@ from zoneinfo import ZoneInfo
 import sqlite3
 import csv
 import io
+import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, Response
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
@@ -86,6 +88,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+os.makedirs("static", exist_ok=True)
+app.mount("/static", StaticFiles(directory="static"), name="static")
+
 def get_db():
     conn = sqlite3.connect('acil_kod.db')
     conn.row_factory = sqlite3.Row
@@ -99,8 +104,8 @@ class LocationCreate(BaseModel):
 
 class KodTetikleRequest(BaseModel):
     kod_renk: str
-    konum: str  # Flutter tarafından gönderilen birleşik konum metni
-    veren_kullanici: str = "Bilinmeyen Personel"  # Flutter'dan gelen personel adı
+    konum: str
+    veren_kullanici: str = "Bilinmeyen Personel"
 
 class DeviceRegister(BaseModel):
     device_id: str
@@ -117,7 +122,6 @@ class KodKapatRequest(BaseModel):
 def read_root():
     return {"status": "online", "message": "Acil Kod Sistemi API Aktif Çalışıyor"}
 
-# Hem /api/locations hem /api/konumlar destekleniyor
 @app.get("/api/locations")
 @app.get("/api/konumlar")
 def get_locations():
@@ -156,7 +160,6 @@ def delete_location(location_id: int):
     conn.close()
     return {"status": "success", "message": "Konum silindi."}
 
-# Flutter Mobil / Web'den Gelen Kod Çağrıları İçin Uç Noktalar
 @app.post("/api/kod-gonder")
 @app.post("/api/kod-tetikle")
 @app.post("/api/kod-ver")
@@ -164,7 +167,6 @@ def acil_kod_ver(req: KodTetikleRequest):
     conn = get_db()
     cursor = conn.cursor()
     
-    # Konum metnine göre eşleşen konumu bulmaya çalışalım, yoksa ilkini alalım
     cursor.execute("SELECT id FROM locations LIMIT 1")
     first_loc = cursor.fetchone()
     loc_id = first_loc["id"] if first_loc else 1
@@ -287,7 +289,6 @@ def get_all_logs():
     conn.close()
     return [dict(row) for row in rows]
 
-# SKS UYUMLU CSV EXPORT ENDPOINT'İ
 @app.get("/api/admin/export-csv")
 def export_sks_csv():
     conn = get_db()
@@ -325,7 +326,146 @@ def export_sks_csv():
         headers={"Content-Disposition": "attachment; filename=SKS_Acil_Kod_Raporu.csv"}
     )
 
-# 5. WEB ADMIN PANEL ARAYÜZÜ (HTML/JS)
+# 5. IOS / WEB ACİL EKİP EKRANI (/ekip-web)
+@app.get("/ekip-web", response_class=HTMLResponse)
+def ekip_web():
+    return """<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>Acil Kod - Ekip Ekranı</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 0; padding: 20px; background: #f4f6f9; text-align: center; }
+    .box { max-width: 460px; margin: 30px auto; background: #fff; padding: 24px; border-radius: 14px; box-shadow: 0 4px 16px rgba(0,0,0,0.08); }
+    .alert-box { background: #fff0f0; border: 2px solid #d32f2f; }
+    button { padding: 14px 20px; font-size: 16px; border: none; border-radius: 10px; cursor: pointer; font-weight: bold; margin-top: 12px; }
+    .btn-start { background: #1976d2; color: #fff; width: 100%; }
+    .btn-close { background: #2e7d32; color: #fff; width: 100%; }
+    .status { font-size: 13px; color: #666; margin-top: 14px; }
+  </style>
+</head>
+<body>
+  <div class="box" id="card">
+    <h2>Acil Müdahale Ekibi (Web)</h2>
+    <p id="info">iOS Safari'de ses izni için önce aşağıdaki butona dokun.</p>
+    <input id="personel" type="text" placeholder="Ad Soyad" style="width:100%;padding:12px;border-radius:8px;border:1px solid #ccc;box-sizing:border-box;margin-bottom:8px;" />
+    <button class="btn-start" id="startBtn" onclick="sesiAktifEt()">Sesi Aktifleştir ve İzlemeye Başla</button>
+    <div id="activeArea" style="display:none;">
+      <h1 id="kodTitle" style="color:#c62828;margin:12px 0;"></h1>
+      <p id="konumText" style="font-size:18px;font-weight:bold;"></p>
+      <p id="zamanText" style="color:#666;"></p>
+      <button class="btn-close" onclick="cagriyiKapat()">Çağrıyı Kabul Et / Kapat</button>
+    </div>
+    <div class="status" id="statusText">Ses durumu: Bekleniyor</div>
+  </div>
+
+  <audio id="sirenAudio" src="/static/siren.mp3" loop preload="auto"></audio>
+
+  <script>
+    const audio = document.getElementById("sirenAudio");
+    let sesIzinli = false;
+    let alarmCaliniyor = false;
+    let aktifLogId = null;
+    let pollTimer = null;
+
+    async function sesiAktifEt() {
+      const ad = document.getElementById("personel").value.trim();
+      if (!ad) {
+        alert("Lütfen önce ad soyad girin.");
+        return;
+      }
+      localStorage.setItem("acil_personel", ad);
+      try {
+        audio.muted = false;
+        audio.volume = 1.0;
+        await audio.play();
+        audio.pause();
+        audio.currentTime = 0;
+        sesIzinli = true;
+        document.getElementById("startBtn").style.display = "none";
+        document.getElementById("personel").disabled = true;
+        document.getElementById("statusText").innerText = "Ses izni alındı, sunucu dinleniyor...";
+        if (!pollTimer) {
+          kontrolEt();
+          pollTimer = setInterval(kontrolEt, 3000);
+        }
+      } catch (e) {
+        alert("Ses izni alınamadı: " + e);
+      }
+    }
+
+    async function sirenCal() {
+      if (!sesIzinli || alarmCaliniyor) return;
+      try {
+        audio.currentTime = 0;
+        await audio.play();
+        alarmCaliniyor = true;
+        document.getElementById("statusText").innerText = "🚨 ALARM ÇALIYOR!";
+      } catch (e) {
+        document.getElementById("statusText").innerText = "Ses çalma engellendi: " + e;
+      }
+    }
+
+    function sirenDurdur() {
+      alarmCaliniyor = false;
+      audio.pause();
+      audio.currentTime = 0;
+      if (sesIzinli) {
+        document.getElementById("statusText").innerText = "Sistem dinleniyor (Ses aktif)";
+      }
+    }
+
+    async function kontrolEt() {
+      try {
+        const res = await fetch("/api/aktif-kod", { cache: "no-store" });
+        const data = await res.json();
+        const card = document.getElementById("card");
+        const activeArea = document.getElementById("activeArea");
+
+        if (data.has_active) {
+          aktifLogId = data.log_id;
+          card.classList.add("alert-box");
+          activeArea.style.display = "block";
+          document.getElementById("info").innerText = "Aktif acil kod çağrısı var!";
+          document.getElementById("kodTitle").innerText = "🚨 " + (data.kod_renk || "") + " KOD";
+          document.getElementById("konumText").innerText = "Konum: " + (data.konum || "");
+          document.getElementById("zamanText").innerText = "Zaman: " + (data.zaman || "");
+          await sirenCal();
+        } else {
+          aktifLogId = null;
+          card.classList.remove("alert-box");
+          activeArea.style.display = "none";
+          document.getElementById("info").innerText = "Şu an aktif acil kod çağrısı bulunmuyor.";
+          sirenDurdur();
+        }
+      } catch (e) {
+        document.getElementById("statusText").innerText = "Bağlantı hatası: " + e;
+      }
+    }
+
+    async function cagriyiKapat() {
+      if (!aktifLogId) return;
+      sirenDurdur();
+      const personel = document.getElementById("personel").value.trim() || "Ekip Personeli";
+      await fetch("/api/kod-kapat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ log_id: aktifLogId, kabul_personel: personel })
+      });
+      kontrolEt();
+    }
+
+    window.addEventListener("DOMContentLoaded", () => {
+      const kayitli = localStorage.getItem("acil_personel");
+      if (kayitli) document.getElementById("personel").value = kayitli;
+    });
+  </script>
+</body>
+</html>"""
+
+# 6. WEB ADMIN PANEL ARAYÜZÜ (HTML/JS)
 @app.get("/admin", response_class=HTMLResponse)
 def admin_panel():
     html_content = """<!DOCTYPE html>
