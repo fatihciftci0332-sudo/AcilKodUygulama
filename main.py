@@ -12,11 +12,16 @@ from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
+TR_TZ = ZoneInfo("Europe/Istanbul")
+
+def now_tr_str() -> str:
+    return datetime.now(TR_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
 # 1. VERİTABANI OLUŞTURMA VE BAŞLANGIÇ AYARLARI
 def init_db():
     conn = sqlite3.connect('acil_kod.db')
     cursor = conn.cursor()
-    
+
     # Konumlar Tablosu
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS locations (
@@ -26,7 +31,7 @@ def init_db():
             birim TEXT NOT NULL
         )
     ''')
-    
+
     # Aktif Cihaz Kayıtları Tablosu
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS active_devices (
@@ -37,23 +42,30 @@ def init_db():
             last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
-    
+
     # Acil Kod Logları Tablosu
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS emergency_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             kod_renk TEXT NOT NULL,
             location_id INTEGER,
+            konum_metni TEXT,
             veren_kullanici_id INTEGER,
             veren_kullanici TEXT,
             kabul_eden_kullanici_id TEXT,
-            baslangic_zaman DATETIME DEFAULT CURRENT_TIMESTAMP,
+            baslangic_zaman DATETIME,
             kabul_zaman DATETIME,
             durum TEXT DEFAULT 'AKTIF',
             FOREIGN KEY(location_id) REFERENCES locations(id)
         )
     ''')
-    
+
+    # Eski veritabanı dosyası varsa konum_metni sütunu yoksa ekle
+    cursor.execute("PRAGMA table_info(emergency_logs)")
+    cols = [r[1] for r in cursor.fetchall()]
+    if "konum_metni" not in cols:
+        cursor.execute("ALTER TABLE emergency_logs ADD COLUMN konum_metni TEXT")
+
     # Varsayılan Konum Yoksa Ekle
     cursor.execute("SELECT COUNT(*) FROM locations")
     if cursor.fetchone()[0] == 0:
@@ -65,7 +77,7 @@ def init_db():
                 ("D Blok", "Kat 2", "Protetik Diş Tedavisi")
             ]
         )
-    
+
     conn.commit()
     conn.close()
 
@@ -95,6 +107,26 @@ def get_db():
     conn = sqlite3.connect('acil_kod.db')
     conn.row_factory = sqlite3.Row
     return conn
+
+def resolve_location(cursor, raw_konum: str):
+    temiz = (raw_konum or "").strip()
+    if not temiz:
+        cursor.execute("SELECT id, bina, kat, birim FROM locations ORDER BY id ASC LIMIT 1")
+        row = cursor.fetchone()
+        if row:
+            return row["id"], f"{row['bina']} - {row['kat']} - {row['birim']}"
+        return None, "Belirtilmemiş Konum"
+
+    cursor.execute("SELECT id, bina, kat, birim FROM locations")
+    locs = cursor.fetchall()
+    hedef = temiz.lower()
+
+    for loc in locs:
+        tam_ad = f"{loc['bina']} - {loc['kat']} - {loc['birim']}".lower()
+        if hedef == tam_ad or hedef == loc["birim"].lower() or hedef in tam_ad:
+            return loc["id"], f"{loc['bina']} - {loc['kat']} - {loc['birim']}"
+
+    return None, temiz
 
 # 3. PYDANTIC MODEL TANIMLARI
 class LocationCreate(BaseModel):
@@ -130,7 +162,7 @@ def get_locations():
     cursor.execute("SELECT id, bina, kat, birim FROM locations ORDER BY bina, kat, birim")
     rows = cursor.fetchall()
     conn.close()
-    
+
     result = []
     for row in rows:
         r_dict = dict(row)
@@ -166,20 +198,22 @@ def delete_location(location_id: int):
 def acil_kod_ver(req: KodTetikleRequest):
     conn = get_db()
     cursor = conn.cursor()
-    
-    cursor.execute("SELECT id FROM locations LIMIT 1")
-    first_loc = cursor.fetchone()
-    loc_id = first_loc["id"] if first_loc else 1
+
+    loc_id, konum_gorunen = resolve_location(cursor, req.konum)
+    veren_adi = (req.veren_kullanici or "").strip() or "Bilinmeyen Personel"
+    baslangic_tr = now_tr_str()
 
     cursor.execute('''
-        INSERT INTO emergency_logs (kod_renk, location_id, veren_kullanici, durum)
-        VALUES (?, ?, ?, 'AKTIF')
-    ''', (req.kod_renk, loc_id, req.veren_kullanici))
-    
+        INSERT INTO emergency_logs (
+            kod_renk, location_id, konum_metni, veren_kullanici, baslangic_zaman, durum
+        )
+        VALUES (?, ?, ?, ?, ?, 'AKTIF')
+    ''', (req.kod_renk.strip(), loc_id, konum_gorunen, veren_adi, baslangic_tr))
+
     log_id = cursor.lastrowid
     conn.commit()
     conn.close()
-    
+
     return {"status": "success", "log_id": log_id, "message": f"{req.kod_renk} KOD çağrısı kaydedildi."}
 
 @app.post("/api/register-device")
@@ -188,12 +222,12 @@ def register_device(device: DeviceRegister):
     cursor = conn.cursor()
     cursor.execute("""
         INSERT INTO active_devices (device_id, role, fcm_token, last_seen)
-        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        VALUES (?, ?, ?, ?)
         ON CONFLICT(device_id) DO UPDATE SET
             role = excluded.role,
             fcm_token = excluded.fcm_token,
-            last_seen = CURRENT_TIMESTAMP
-    """, (device.device_id, device.role, device.fcm_token))
+            last_seen = excluded.last_seen
+    """, (device.device_id, device.role, device.fcm_token, now_tr_str()))
     conn.commit()
     conn.close()
     return {"status": "success", "message": f"Cihaz {device.role} olarak kaydedildi."}
@@ -203,63 +237,64 @@ def get_aktif_kod():
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute("""
-        SELECT e.id, e.kod_renk, l.bina, l.kat, l.birim, e.baslangic_zaman
+        SELECT e.id, e.kod_renk, e.konum_metni, e.veren_kullanici,
+               l.bina, l.kat, l.birim, e.baslangic_zaman
         FROM emergency_logs e
         LEFT JOIN locations l ON e.location_id = l.id
         WHERE e.durum = 'AKTIF'
         ORDER BY e.id DESC LIMIT 1
     """)
     row = cursor.fetchone()
-    
+
     if row:
         conn.close()
-        bina = row['bina'] if row['bina'] else 'Ana Bina'
-        kat = row['kat'] if row['kat'] else 'Kat 1'
-        birim = row['birim'] if row['birim'] else 'Poliklinik'
+        loc_birlesik = f"{row['bina']} - {row['kat']} - {row['birim']}" if row['bina'] else None
+        konum_str = row['konum_metni'] or loc_birlesik or 'Poliklinik'
         return {
             "has_active": True,
             "status": "AKTIF",
             "log_id": row["id"],
             "kod_renk": row["kod_renk"],
-            "konum": f"{bina} - {kat} - {birim}",
+            "konum": konum_str,
+            "veren_kullanici": row["veren_kullanici"] or "Bilinmeyen Personel",
             "zaman": row["baslangic_zaman"]
         }
-    
+
     cursor.execute("""
-        SELECT e.id, e.kod_renk, l.bina, l.kat, l.birim, e.kabul_zaman, e.kabul_eden_kullanici_id
+        SELECT e.id, e.kod_renk, e.konum_metni, l.bina, l.kat, l.birim,
+               e.kabul_zaman, e.kabul_eden_kullanici_id
         FROM emergency_logs e
         LEFT JOIN locations l ON e.location_id = l.id
         WHERE e.durum = 'TAMAMLANDI'
-        ORDER BY e.kabul_zaman DESC LIMIT 1
+        ORDER BY e.id DESC LIMIT 1
     """)
     accepted_row = cursor.fetchone()
     conn.close()
-    
+
     if accepted_row:
-        personel_adi = accepted_row["kabul_eden_kullanici_id"] if accepted_row["kabul_eden_kullanici_id"] else "Nöbetçi Ekip Üyesi"
-        bina = accepted_row['bina'] if accepted_row['bina'] else 'Ana Bina'
-        kat = accepted_row['kat'] if accepted_row['kat'] else 'Kat 1'
-        birim = accepted_row['birim'] if accepted_row['birim'] else 'Poliklinik'
+        personel_adi = accepted_row["kabul_eden_kullanici_id"] if accepted_row["kabul_eden_kullanici_id"] else "Ekip Üyesi"
+        loc_birlesik = f"{accepted_row['bina']} - {accepted_row['kat']} - {accepted_row['birim']}" if accepted_row['bina'] else None
+        konum_str = accepted_row['konum_metni'] or loc_birlesik or 'Poliklinik'
         return {
             "has_active": False,
             "recently_accepted": True,
             "accepted_by": personel_adi,
             "kod_renk": accepted_row["kod_renk"],
-            "konum": f"{bina} - {kat} - {birim}"
+            "konum": konum_str
         }
 
     return {"has_active": False, "recently_accepted": False}
 
 @app.post("/api/kod-kapat")
 def acil_kod_kapat(req: KodKapatRequest):
-    tr_zaman = datetime.now(ZoneInfo("Europe/Istanbul")).strftime("%Y-%m-%d %H:%M:%S")
-    
+    tr_zaman = now_tr_str()
+
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute("""
-        UPDATE emergency_logs 
-        SET durum = 'TAMAMLANDI', 
-            kabul_zaman = ?, 
+        UPDATE emergency_logs
+        SET durum = 'TAMAMLANDI',
+            kabul_zaman = ?,
             kabul_eden_kullanici_id = ?
         WHERE id = ?
     """, (tr_zaman, req.kabul_personel, req.log_id))
@@ -267,41 +302,69 @@ def acil_kod_kapat(req: KodKapatRequest):
     conn.close()
     return {"status": "success", "message": f"Acil kod çağrısı {req.kabul_personel} tarafından kapatıldı."}
 
+def hesapla_gecen_saniye(baslangic_str, kabul_str) -> int:
+    if not baslangic_str:
+        return 0
+    try:
+        bas = datetime.strptime(str(baslangic_str)[:19], "%Y-%m-%d %H:%M:%S")
+        if kabul_str and str(kabul_str) != "-":
+            bit = datetime.strptime(str(kabul_str)[:19], "%Y-%m-%d %H:%M:%S")
+        else:
+            bit = datetime.strptime(now_tr_str(), "%Y-%m-%d %H:%M:%S")
+        fark = int((bit - bas).total_seconds())
+        return max(0, fark)
+    except Exception:
+        return 0
+
 @app.get("/api/admin/logs")
 def get_all_logs():
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute("""
-        SELECT 
-            e.id, 
-            e.kod_renk, 
-            COALESCE(l.bina || ' - ' || l.kat || ' - ' || l.birim, 'Genel Poliklinik') as konum,
+        SELECT
+            e.id,
+            e.kod_renk,
+            COALESCE(
+                NULLIF(e.konum_metni, ''),
+                NULLIF(l.bina || ' - ' || l.kat || ' - ' || l.birim, ' -  - '),
+                'Genel Poliklinik'
+            ) as konum,
+            COALESCE(NULLIF(e.veren_kullanici, ''), 'Bilinmeyen Personel') as veren_kullanici,
             e.baslangic_zaman,
             e.kabul_zaman,
             e.durum,
-            COALESCE(e.kabul_eden_kullanici_id, '-') as kabul_eden,
-            ROUND((strftime('%s', COALESCE(e.kabul_zaman, CURRENT_TIMESTAMP)) - strftime('%s', e.baslangic_zaman))) as gecen_saniye
+            COALESCE(e.kabul_eden_kullanici_id, '-') as kabul_eden
         FROM emergency_logs e
         LEFT JOIN locations l ON e.location_id = l.id
         ORDER BY e.id DESC LIMIT 50
     """)
     rows = cursor.fetchall()
     conn.close()
-    return [dict(row) for row in rows]
+
+    sonuc = []
+    for row in rows:
+        d = dict(row)
+        d["gecen_saniye"] = hesapla_gecen_saniye(d.get("baslangic_zaman"), d.get("kabul_zaman"))
+        sonuc.append(d)
+    return sonuc
 
 @app.get("/api/admin/export-csv")
 def export_sks_csv():
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute("""
-        SELECT 
-            e.id as 'Çağrı ID', 
-            e.kod_renk as 'Kod Rengi', 
-            COALESCE(l.bina || ' - ' || l.kat || ' - ' || l.birim, 'Genel Poliklinik') as 'Konum',
-            e.baslangic_zaman as 'Çağrı Zamanı',
-            COALESCE(e.kabul_zaman, '-') as 'Müdahale Zamanı',
-            COALESCE(e.kabul_eden_kullanici_id, '-') as 'Müdahale Eden Personel',
-            ROUND((strftime('%s', COALESCE(e.kabul_zaman, CURRENT_TIMESTAMP)) - strftime('%s', e.baslangic_zaman))) as 'Müdahale Süresi (Saniye)',
+        SELECT
+            e.id as 'Cagri_ID',
+            e.kod_renk as 'Kod_Rengi',
+            COALESCE(
+                NULLIF(e.konum_metni, ''),
+                NULLIF(l.bina || ' - ' || l.kat || ' - ' || l.birim, ' -  - '),
+                'Genel Poliklinik'
+            ) as 'Konum',
+            COALESCE(NULLIF(e.veren_kullanici, ''), 'Bilinmeyen Personel') as 'Kodu_Veren',
+            e.baslangic_zaman as 'Cagri_Zamani',
+            COALESCE(e.kabul_zaman, '-') as 'Mudahale_Zamani',
+            COALESCE(e.kabul_eden_kullanici_id, '-') as 'Mudahale_Eden_Personel',
             e.durum as 'Durum'
         FROM emergency_logs e
         LEFT JOIN locations l ON e.location_id = l.id
@@ -312,21 +375,30 @@ def export_sks_csv():
 
     output = io.StringIO()
     writer = csv.writer(output, delimiter=';')
-    
-    writer.writerow(['Çağrı ID', 'Kod Rengi', 'Konum', 'Çağrı Zamanı', 'Müdahale Zamanı', 'Müdahale Eden Personel', 'Müdahale Süresi (Saniye)', 'Durum'])
-    
+
+    writer.writerow([
+        'Çağrı ID', 'Kod Rengi', 'Konum', 'Kodu Veren Personel',
+        'Çağrı Zamanı', 'Müdahale Zamanı', 'Müdahale Eden Personel',
+        'Müdahale Süresi (Saniye)', 'Durum'
+    ])
+
     for r in rows:
-        writer.writerow([r['Çağrı ID'], r['Kod Rengi'], r['Konum'], r['Çağrı Zamanı'], r['Müdahale Zamanı'], r['Müdahale Eden Personel'], r['Müdahale Süresi (Saniye)'], r['Durum']])
+        sure_sn = hesapla_gecen_saniye(r['Cagri_Zamani'], r['Mudahale_Zamani'])
+        writer.writerow([
+            r['Cagri_ID'], r['Kod_Rengi'], r['Konum'], r['Kodu_Veren'],
+            r['Cagri_Zamani'], r['Mudahale_Zamani'], r['Mudahale_Eden_Personel'],
+            sure_sn, r['Durum']
+        ])
 
     csv_data = "\ufeff" + output.getvalue()
-    
+
     return Response(
         content=csv_data,
         media_type="text/csv",
         headers={"Content-Disposition": "attachment; filename=SKS_Acil_Kod_Raporu.csv"}
     )
 
-# 5. IOS / WEB ACİL EKİP EKRANI (/ekip-web)
+# 5. WEB ACİL EKİP EKRANI (/ekip-web)
 @app.get("/ekip-web", response_class=HTMLResponse)
 def ekip_web():
     return """<!DOCTYPE html>
@@ -334,7 +406,6 @@ def ekip_web():
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>Acil Kod - Ekip Ekranı</title>
   <style>
     body { font-family: Arial, sans-serif; margin: 0; padding: 20px; background: #f4f6f9; text-align: center; }
@@ -349,12 +420,13 @@ def ekip_web():
 <body>
   <div class="box" id="card">
     <h2>Acil Müdahale Ekibi (Web)</h2>
-    <p id="info">iOS Safari'de ses izni için önce aşağıdaki butona dokun.</p>
+    <p id="info">Ses izni için önce aşağıdaki butona dokun.</p>
     <input id="personel" type="text" placeholder="Ad Soyad" style="width:100%;padding:12px;border-radius:8px;border:1px solid #ccc;box-sizing:border-box;margin-bottom:8px;" />
     <button class="btn-start" id="startBtn" onclick="sesiAktifEt()">Sesi Aktifleştir ve İzlemeye Başla</button>
     <div id="activeArea" style="display:none;">
       <h1 id="kodTitle" style="color:#c62828;margin:12px 0;"></h1>
       <p id="konumText" style="font-size:18px;font-weight:bold;"></p>
+      <p id="verenText" style="color:#444;"></p>
       <p id="zamanText" style="color:#666;"></p>
       <button class="btn-close" onclick="cagriyiKapat()">Çağrıyı Kabul Et / Kapat</button>
     </div>
@@ -431,6 +503,7 @@ def ekip_web():
           document.getElementById("info").innerText = "Aktif acil kod çağrısı var!";
           document.getElementById("kodTitle").innerText = "🚨 " + (data.kod_renk || "") + " KOD";
           document.getElementById("konumText").innerText = "Konum: " + (data.konum || "");
+          document.getElementById("verenText").innerText = "Kodu Veren: " + (data.veren_kullanici || "");
           document.getElementById("zamanText").innerText = "Zaman: " + (data.zaman || "");
           await sirenCal();
         } else {
@@ -476,7 +549,7 @@ def admin_panel():
     <title>Acil Kod Sistemi - SKS Yönetim Paneli</title>
     <style>
         body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #f4f6f9; margin: 20px; }
-        .container { max-width: 1100px; margin: 0 auto; background: white; padding: 25px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
+        .container { max-width: 1150px; margin: 0 auto; background: white; padding: 25px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
         h2 { color: #333; border-bottom: 2px solid #007bff; padding-bottom: 10px; margin-top: 0; }
         .section-title { font-size: 18px; font-weight: bold; margin-top: 25px; margin-bottom: 10px; color: #495057; display: flex; align-items: center; justify-content: space-between; }
         .form-group { display: flex; gap: 10px; margin-bottom: 20px; flex-wrap: wrap; }
@@ -503,7 +576,7 @@ def admin_panel():
 <body>
     <div class="container">
         <h2>🏥 Hastane Acil Kod Yönetim Paneli (SKS Canlı Takip)</h2>
-        
+
         <div class="section-title">
             <span>🚨 Canlı & Geçmiş Acil Kod Takip Ekranı</span>
             <a href="/api/admin/export-csv" class="btn-excel">📊 Excel / CSV Raporu İndir</a>
@@ -514,6 +587,7 @@ def admin_panel():
                     <th>ID</th>
                     <th>Kod Rengi</th>
                     <th>Konum</th>
+                    <th>Kodu Veren</th>
                     <th>Çağrı Zamanı</th>
                     <th>Müdahale Eden Personel</th>
                     <th>SKS Müdahale Süresi</th>
@@ -521,7 +595,7 @@ def admin_panel():
                 </tr>
             </thead>
             <tbody id="logsTableBody">
-                <tr><td colspan="7">Çağrı verileri yükleniyor...</td></tr>
+                <tr><td colspan="8">Çağrı verileri yükleniyor...</td></tr>
             </tbody>
         </table>
 
@@ -567,19 +641,20 @@ def admin_panel():
                 tbody.innerHTML = '';
 
                 if (logs.length === 0) {
-                    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;">Henüz tetiklenmiş acil kod kaydı bulunmuyor.</td></tr>';
+                    tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;">Henüz tetiklenmiş acil kod kaydı bulunmuyor.</td></tr>';
                     return;
                 }
 
                 logs.forEach(log => {
                     const durumClass = log.durum === 'AKTIF' ? 'status-AKTIF' : 'status-TAMAMLANDI';
                     const sureText = formatSaniye(log.gecen_saniye);
-                    
+
                     tbody.innerHTML += `
                         <tr>
                             <td>#${log.id}</td>
                             <td><span class="badge badge-${log.kod_renk}">${log.kod_renk} KOD</span></td>
                             <td><b>${log.konum || 'Bilinmiyor'}</b></td>
+                            <td>${log.veren_kullanici || 'Bilinmeyen Personel'}</td>
                             <td>${log.baslangic_zaman}</td>
                             <td><b>${log.kabul_eden}</b></td>
                             <td><span style="color: #d9534f; font-weight: bold;">${sureText}</span></td>
@@ -599,7 +674,7 @@ def admin_panel():
                 const locations = await res.json();
                 const tbody = document.getElementById('konumTableBody');
                 tbody.innerHTML = '';
-                
+
                 if (locations.length === 0) {
                     tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;">Henüz kayıtlı konum yok.</td></tr>';
                     return;
